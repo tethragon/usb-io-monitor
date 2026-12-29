@@ -31,7 +31,7 @@ This happens because the Linux kernel aggressively buffers disk writes in RAM (*
 
 ## Screenshot
 
-![USB I/O & Kernel Write-Cache Monitor Screenshot](assets/screenshot.png)
+![USB I/O & Kernel Write-Cache Monitor Screenshot](assets/USB I-O & Cache Monitor_001.png)
 
 ## Key Features
 
