@@ -29,9 +29,11 @@ This happens because the Linux kernel aggressively buffers disk writes in RAM (*
 * The **actual physical read/write speed**, in-flight I/O queue, and write trend sparkline hitting your USB/SD devices.
 * When it is truly safe to unplug — plus a single keypress to flush buffers or safely power off the drive.
 
-## Screenshot
+## Screenshots
 
 ![USB I/O & Kernel Write-Cache Monitor Screenshot](assets/Screenshot_001.png)
+
+![USB I/O & Kernel Write-Cache Monitor Screenshot](assets/Screenshot_002.png)
 
 ## Key Features
 
