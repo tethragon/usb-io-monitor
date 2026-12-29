@@ -42,7 +42,9 @@ if [[ ! -t 0 || ! -t 1 ]]; then
         TITLE="USB I/O & Cache Monitor"
         GEOM="104x34"
 
-        if command -v gnome-terminal >/dev/null 2>&1; then
+        if command -v velocitty >/dev/null 2>&1; then
+            exec velocitty -e env USB_MON_SPAWNED=1 "$SCRIPT_PATH" "$@"
+        elif command -v gnome-terminal >/dev/null 2>&1; then
             exec gnome-terminal --title="$TITLE" --geometry="$GEOM" -- env USB_MON_SPAWNED=1 "$SCRIPT_PATH" "$@"
         elif command -v xfce4-terminal >/dev/null 2>&1; then
             exec xfce4-terminal --title="$TITLE" --geometry="$GEOM" -x env USB_MON_SPAWNED=1 "$SCRIPT_PATH" "$@"
