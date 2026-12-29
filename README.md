@@ -5,7 +5,7 @@ A lightweight, zero-dependency, real-time TUI (Terminal User Interface) monitor 
 ## Table of Contents
 
 - [Why This Exists (The Problem It Solves)](#why-this-exists-the-problem-it-solves)
-- [Screenshot](#screenshot)
+- [Screenshot](#screenshots)
 - [Key Features](#key-features)
 - [Requirements](#requirements)
 - [Installation & Usage](#installation--usage)
