@@ -61,7 +61,7 @@ Most Linux distributions include everything out of the box:
 ### Quick Start
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/usb-io-monitor.git
+git clone https://github.com/tethragon/usb-io-monitor.git
 cd usb-io-monitor
 chmod +x usb-io-monitor.sh
 ./usb-io-monitor.sh
