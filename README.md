@@ -76,7 +76,7 @@ Since the script includes built-in terminal detection and auto-launching, you ca
 
 > **Tip:** On desktop environments where double-clicking a `.sh` file opens it in a text editor by default (e.g., GNOME Files / Nautilus), right-click the file and choose **Run as a Program**, or launch it from a terminal with `./usb-io-monitor.sh`.
 
-### Quick Start
+### Option 2: Clone via Git (Terminal)
 
 ```bash
 git clone https://github.com/tethragon/usb-io-monitor.git
