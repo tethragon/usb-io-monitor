@@ -60,6 +60,22 @@ Most Linux distributions include everything out of the box:
 
 ## Installation & Usage
 
+### Option 1: Direct Download (GUI — No Git Required)
+
+Since the script includes built-in terminal detection and auto-launching, you can download and run it directly from your Desktop or file manager:
+
+1. Click on **`usb-io-monitor.sh`** in the file list above.
+2. Click the **Download raw file** button (top-right of the code view) and save it to your Desktop or any preferred folder.
+3. Make the script executable:
+   * **Via File Manager (GUI):** Right-click `usb-io-monitor.sh` → **Properties** → **Permissions** → check **Allow executing file as program**.
+   * **Or via Terminal:**
+     ```bash
+     chmod +x ~/Desktop/usb-io-monitor.sh
+     ```
+4. **Double-click** `usb-io-monitor.sh` and select **Run** (or **Run in Terminal**, depending on your desktop environment). The script will automatically detect your terminal emulator and launch in a properly sized window.
+
+> **Tip:** On desktop environments where double-clicking a `.sh` file opens it in a text editor by default (e.g., GNOME Files / Nautilus), right-click the file and choose **Run as a Program**, or launch it from a terminal with `./usb-io-monitor.sh`.
+
 ### Quick Start
 
 ```bash
