@@ -23,6 +23,16 @@
 set -u
 export LC_NUMERIC=C
 
+# Require Bash 5.0+ ($EPOCHREALTIME) with a clean error before touching the TTY
+if (( BASH_VERSINFO[0] < 5 )); then
+    msg="Bash 5.0+ is required (found ${BASH_VERSION:-unknown})."
+    printf 'Error: %s\n' "$msg" >&2
+    if [[ ! -t 1 ]] && command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical "USB I/O Monitor" "$msg"
+    fi
+    exit 1
+fi
+
 # ------------------------------------------------------------------------------
 # 1. AUTO-TERMINAL DETECTION & LAUNCH
 # ------------------------------------------------------------------------------
@@ -94,8 +104,10 @@ readonly DEFAULT_STATUS="Press [S] to flush buffers or [1-9] to safely eject a d
 # ------------------------------------------------------------------------------
 REFRESH_SEC="0.5"
 PAUSED=0
+JUST_RESUMED=0
 TICK=0
 NEED_CLEAR=1
+TERM_W=100
 DIRTY_KB=0
 WRITEBACK_KB=0
 TOTAL_CACHE_KB=0
@@ -134,6 +146,7 @@ for _os_file in /etc/os-release /usr/lib/os-release; do
         break
     fi
 done
+OS_NAME="${OS_NAME//[[:cntrl:]]/}"
 : "${OS_NAME:=Linux}"
 (( ${#OS_NAME} > 24 )) && OS_NAME="${OS_NAME:0:23}…"
 unset _os_file _os_name _os_pretty _k _v
@@ -141,6 +154,7 @@ unset _os_file _os_name _os_pretty _k _v
 # Cross-distro hostname (Arch/minimal distros may not ship `hostname`)
 HOSTNAME_SHORT="${HOSTNAME%%.*}"
 [[ -z "$HOSTNAME_SHORT" ]] && HOSTNAME_SHORT="$(hostname -s 2>/dev/null || echo "linux")"
+HOSTNAME_SHORT="${HOSTNAME_SHORT//[[:cntrl:]]/}"
 
 declare -A PREV_W_SEC PREV_R_SEC TOT_W_BYTES TOT_R_BYTES PEAK_W_BPS LAST_WRITE_MS SPARK_HIST
 declare -a CURRENT_DEVS=()
@@ -148,10 +162,16 @@ declare -a CURRENT_DEVS=()
 # ------------------------------------------------------------------------------
 # 4. CLEANUP & SIGNALS
 # ------------------------------------------------------------------------------
+ORIG_STTY="$(stty -g 2>/dev/null || true)"
+
 cleanup() {
     tput cnorm 2>/dev/null || printf '\033[?25h'
     printf '\033[?1049l%s' "$RST"
-    stty echo 2>/dev/null || true
+    if [[ -n "${ORIG_STTY:-}" ]]; then
+        stty "$ORIG_STTY" 2>/dev/null || true
+    else
+        stty echo 2>/dev/null || true
+    fi
     rm -rf "$TMP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -171,6 +191,12 @@ now_ms() {
     REPLY=$(( sec * 1000 + 10#${usec:0:3} ))
 }
 
+sanitize_str() {
+    # Neutralize terminal escape sequences (CSI/OSC/BEL) and control chars
+    local s="${1//$'\t'/ }"
+    REPLY="${s//[[:cntrl:]]/}"
+}
+
 visible_len() {
     local s="$1" out=""
     while [[ "$s" =~ $ANSI_RE ]]; do
@@ -179,6 +205,34 @@ visible_len() {
     done
     out+="$s"
     REPLY=${#out}
+}
+
+truncate_ansi() {
+    # Truncate an ANSI-styled string to strictly `max` visible columns (assumes vl > max)
+    local s="$1" max="$2" out="" vis=0 chunk rest take seq_len
+    local keep=$(( max - 1 ))
+    if (( max <= 0 )); then
+        REPLY=""
+        return
+    fi
+    while [[ "$s" =~ $ANSI_RE ]]; do
+        chunk="${BASH_REMATCH[1]}"
+        rest="${BASH_REMATCH[2]}"
+        if (( vis + ${#chunk} >= keep )); then
+            take=$(( keep - vis ))
+            (( take > 0 )) && out+="${chunk:0:$take}"
+            REPLY="${out}…${RST}"
+            return
+        fi
+        out+="$chunk"
+        vis=$(( vis + ${#chunk} ))
+        seq_len=$(( ${#s} - ${#chunk} - ${#rest} ))
+        out+="${s:${#chunk}:$seq_len}"
+        s="$rest"
+    done
+    take=$(( keep - vis ))
+    (( take > 0 )) && out+="${s:0:$take}"
+    REPLY="${out}…${RST}"
 }
 
 repeat_char() {
@@ -297,23 +351,39 @@ make_sparkline() {
 }
 
 # ------------------------------------------------------------------------------
-# 6. BOX DRAWING HELPERS (PIXEL-ACCURATE ALIGNMENT)
+# 6. BOX DRAWING HELPERS (EXACT WIDTH-SAFE ALIGNMENT)
 # ------------------------------------------------------------------------------
 box_top() {
     local title_left="$1" title_right="$2" width="$3" border_col="${4:-$C_BORDER}"
     local inner=$(( width - 2 ))
-    local vl vr dash_len
+    local vl vr dash_len max_vl
     visible_len "$title_left"; vl=$REPLY
     visible_len "$title_right"; vr=$REPLY
 
     if [[ -n "$title_right" ]]; then
-        dash_len=$(( inner - vl - vr - 4 ))
-        (( dash_len < 1 )) && dash_len=1
+        # Fixed visible overhead: "╭─ " (3) + " " (1) + " " (1) + " ─╮" (3) = 8 = 2 + 6
+        dash_len=$(( inner - vl - vr - 6 ))
+        if (( dash_len < 1 )); then
+            max_vl=$(( inner - vr - 7 ))
+            if (( max_vl >= 2 )); then
+                truncate_ansi "$title_left" "$max_vl"
+                title_left="$REPLY"
+            fi
+            dash_len=1
+        fi
         repeat_char "$dash_len" "─"
         REPLY="${border_col}╭─${RST} ${title_left} ${border_col}${REPLY}${RST} ${title_right} ${border_col}─╮${RST}"
     else
-        dash_len=$(( inner - vl - 2 ))
-        (( dash_len < 1 )) && dash_len=1
+        # Fixed visible overhead: "╭─ " (3) + " " (1) + "╮" (1) = 5 = 2 + 3
+        dash_len=$(( inner - vl - 3 ))
+        if (( dash_len < 1 )); then
+            max_vl=$(( inner - 4 ))
+            if (( max_vl >= 2 )); then
+                truncate_ansi "$title_left" "$max_vl"
+                title_left="$REPLY"
+            fi
+            dash_len=1
+        fi
         repeat_char "$dash_len" "─"
         REPLY="${border_col}╭─${RST} ${title_left} ${border_col}${REPLY}╮${RST}"
     fi
@@ -322,18 +392,29 @@ box_top() {
 box_row() {
     local left="$1" right="$2" width="$3" border_col="${4:-$C_BORDER}"
     local inner=$(( width - 4 )) # 1-space padding on left & right
-    local vl vr gap
+    local vl vr gap max_vl
     visible_len "$left"; vl=$REPLY
     visible_len "$right"; vr=$REPLY
 
     if [[ -n "$right" ]]; then
         gap=$(( inner - vl - vr ))
-        (( gap < 1 )) && gap=1
+        if (( gap < 1 )); then
+            max_vl=$(( inner - vr - 1 ))
+            if (( max_vl >= 2 )); then
+                truncate_ansi "$left" "$max_vl"
+                left="$REPLY"
+            fi
+            gap=1
+        fi
         repeat_char "$gap" " "
         REPLY="${border_col}│${RST} ${left}${REPLY}${right} ${border_col}│${RST}"
     else
         gap=$(( inner - vl ))
-        (( gap < 0 )) && gap=0
+        if (( gap < 0 )); then
+            truncate_ansi "$left" "$inner"
+            left="$REPLY"
+            gap=0
+        fi
         repeat_char "$gap" " "
         REPLY="${border_col}│${RST} ${left}${REPLY} ${border_col}│${RST}"
     fi
@@ -394,6 +475,11 @@ get_device_label() {
     [[ -r "/sys/block/$dev/device/model" ]]  && model="$(< "/sys/block/$dev/device/model")"
     [[ -r "/sys/block/$dev/device/name" ]]   && name="$(< "/sys/block/$dev/device/name")"
 
+    # Sanitize untrusted sysfs/USB descriptor strings before rendering
+    sanitize_str "$vendor"; vendor="$REPLY"
+    sanitize_str "$model";  model="$REPLY"
+    sanitize_str "$name";   name="$REPLY"
+
     # Trim leading/trailing whitespace
     vendor="${vendor#"${vendor%%[![:space:]]*}"}"; vendor="${vendor%"${vendor##*[![:space:]]}"}"
     model="${model#"${model%%[![:space:]]*}"}";   model="${model%"${model##*[![:space:]]}"}"
@@ -419,6 +505,8 @@ get_mount_summary() {
         mp="${line#* }"
         [[ "$mp" == "$line" || -z "$mp" ]] && continue
         mp="${mp//\\x20/ }"
+        sanitize_str "$fs"; fs="$REPLY"
+        sanitize_str "$mp"; mp="$REPLY"
         if [[ -n "$out" ]]; then
             out+=", $mp"
         else
@@ -451,8 +539,9 @@ read_meminfo_cache() {
 
 set_status() {
     local type="$1" msg="$2" ttl="${3:-5}"
+    sanitize_str "$msg"
     STATUS_TYPE="$type"
-    STATUS_MSG="$msg"
+    STATUS_MSG="$REPLY"
     now_ms
     STATUS_EXPIRE=$(( REPLY + ttl * 1000 ))
 }
@@ -468,6 +557,10 @@ trigger_sync() {
 
 trigger_eject() {
     local idx="$1"
+    if ! command -v udisksctl >/dev/null 2>&1; then
+        set_status "err" "Safe Eject requires 'udisksctl' (install udisks2)." 5
+        return
+    fi
     if (( idx < 1 || idx > ${#CURRENT_DEVS[@]} )); then
         set_status "warn" "No removable device in slot [$idx]." 3
         return
@@ -550,10 +643,12 @@ while true; do
         STATUS_EXPIRE=0
     fi
 
-    # Responsive terminal width clamping
-    TERM_W="$(tput cols 2>/dev/null || echo 100)"
-    (( TERM_W < 72 )) && TERM_W=72
-    (( TERM_W > 124 )) && TERM_W=124
+    # Query terminal width only on startup and SIGWINCH resize
+    if (( NEED_CLEAR == 1 )); then
+        TERM_W="$(tput cols 2>/dev/null || echo 100)"
+        (( TERM_W < 72 )) && TERM_W=72
+        (( TERM_W > 124 )) && TERM_W=124
+    fi
 
     # Poll devices & kernel cache
     if (( PAUSED == 0 )); then
@@ -598,7 +693,11 @@ while true; do
     FRAME+="${REPLY}${EL}${NL}"
 
     H_LEFT="${LIVE_BADGE}  ${C_SUB}Time:${RST} ${C_TEXT}${CLOCK_STR}${RST}   ${C_SUB}Removable:${RST} ${BOLD}${C_CYAN}${#CURRENT_DEVS[@]}${RST}"
-    H_RIGHT="${C_SUB}Host:${RST} ${C_TEXT}${HOSTNAME_SHORT}${RST}"
+    visible_len "$H_LEFT"
+    MAX_HOST=$(( TERM_W - 4 - REPLY - 8 )) # 6 for "Host: " + 2 min gap
+    (( MAX_HOST < 4 )) && MAX_HOST=4
+    truncate_str "$HOSTNAME_SHORT" "$MAX_HOST"
+    H_RIGHT="${C_SUB}Host:${RST} ${C_TEXT}${REPLY}${RST}"
     box_row "$H_LEFT" "$H_RIGHT" "$TERM_W" "$C_ACCENT"
     FRAME+="${REPLY}${EL}${NL}"
 
@@ -610,11 +709,12 @@ while true; do
     fmt_kb "$WRITEBACK_KB";   WB_FMT="$REPLY"
     fmt_kb "$TOTAL_CACHE_KB"; TOT_CACHE_FMT="$REPLY"
 
-    if (( TOTAL_CACHE_KB >= 4096 )); then
+    # Trigger FLUSHING on active writeback, manual sync with backlog, or high dirty cache (>= 64 MB)
+    if (( WRITEBACK_KB >= 512 || TOTAL_CACHE_KB >= 65536 )) || { [[ -n "$SYNC_PID" ]] && (( TOTAL_CACHE_KB >= 1024 )); }; then
         CACHE_BADGE="${BG_BADGE_RED}${BOLD}${C_RED} ● FLUSHING ${RST}"
         CACHE_BAR_COL="$C_PEACH"
         CACHE_BORDER="$C_PEACH"
-    elif (( TOTAL_CACHE_KB >= 1024 )); then
+    elif (( WRITEBACK_KB > 0 || TOTAL_CACHE_KB >= 8192 )); then
         CACHE_BADGE="${BG_BADGE_YEL}${BOLD}${C_YELLOW} ● PENDING ${RST}"
         CACHE_BAR_COL="$C_YELLOW"
         CACHE_BORDER="$C_BORDER"
@@ -632,11 +732,11 @@ while true; do
     box_row "$C_LEFT" "$C_RIGHT" "$TERM_W" "$CACHE_BORDER"
     FRAME+="${REPLY}${EL}${NL}"
 
-    CACHE_BAR_W=$(( TERM_W - 26 ))
+    fmt_kb "$PEAK_CACHE_KB"; PEAK_C_FMT="$REPLY"
+    CACHE_BAR_W=$(( TERM_W - 12 - ${#PEAK_C_FMT} ))
     (( CACHE_BAR_W < 18 )) && CACHE_BAR_W=18
     make_bar "$TOTAL_CACHE_KB" "$PEAK_CACHE_KB" "$CACHE_BAR_W" "$CACHE_BAR_COL"
     CACHE_BAR="$REPLY"
-    fmt_kb "$PEAK_CACHE_KB"; PEAK_C_FMT="$REPLY"
     box_row "${CACHE_BAR}" "${C_MUTED}peak: ${PEAK_C_FMT}${RST}" "$TERM_W" "$CACHE_BORDER"
     FRAME+="${REPLY}${EL}${NL}"
 
@@ -685,32 +785,34 @@ while true; do
                 dw_bytes=$(( dw_sec * 512 ))
                 dr_bytes=$(( dr_sec * 512 ))
 
-                w_bps=$(( dw_bytes * 1000 / DT_MS ))
-                r_bps=$(( dr_bytes * 1000 / DT_MS ))
-
                 TOT_W_BYTES[$dev]=$(( TOT_W_BYTES[$dev] + dw_bytes ))
                 TOT_R_BYTES[$dev]=$(( TOT_R_BYTES[$dev] + dr_bytes ))
-                (( w_bps > PEAK_W_BPS[$dev] )) && PEAK_W_BPS[$dev]=$w_bps
-
-                if (( w_bps > 0 || inflight > 0 )); then
-                    LAST_WRITE_MS[$dev]=$NOW_MS
-                fi
-
                 PREV_W_SEC[$dev]=$w_sec
                 PREV_R_SEC[$dev]=$r_sec
 
-                # Update sparkline history (last 24 samples)
-                local_hist="${SPARK_HIST[$dev]}"
-                if [[ -z "$local_hist" ]]; then
-                    local_hist="$w_bps"
-                else
-                    local_hist="$local_hist $w_bps"
-                    read -r -a _tmp_arr <<< "$local_hist"
-                    if (( ${#_tmp_arr[@]} > 24 )); then
-                        local_hist="${_tmp_arr[*]: -24}"
+                # On first tick after Pause/Resume, re-baseline counters without spiking speed/peak
+                if (( JUST_RESUMED == 0 )); then
+                    w_bps=$(( dw_bytes * 1000 / DT_MS ))
+                    r_bps=$(( dr_bytes * 1000 / DT_MS ))
+                    (( w_bps > PEAK_W_BPS[$dev] )) && PEAK_W_BPS[$dev]=$w_bps
+
+                    if (( w_bps > 0 || inflight > 0 )); then
+                        LAST_WRITE_MS[$dev]=$NOW_MS
                     fi
+
+                    # Update sparkline history (last 24 samples)
+                    local_hist="${SPARK_HIST[$dev]}"
+                    if [[ -z "$local_hist" ]]; then
+                        local_hist="$w_bps"
+                    else
+                        local_hist="$local_hist $w_bps"
+                        read -r -a _tmp_arr <<< "$local_hist"
+                        if (( ${#_tmp_arr[@]} > 24 )); then
+                            local_hist="${_tmp_arr[*]: -24}"
+                        fi
+                    fi
+                    SPARK_HIST[$dev]="$local_hist"
                 fi
-                SPARK_HIST[$dev]="$local_hist"
             fi
 
             # Determine device state (with 3s cooldown hysteresis)
@@ -722,7 +824,8 @@ while true; do
                     DEV_BADGE="${BG_BADGE_RED}${BOLD}${C_PEACH} ◉ WRITING ${RST}"
                 fi
                 DEV_BORDER="$C_RED"
-            elif (( LAST_WRITE_MS[$dev] > 0 && since_write < 3000 )) || (( LAST_WRITE_MS[$dev] > 0 && since_write < 10000 && TOTAL_CACHE_KB >= 4096 )); then
+            elif (( LAST_WRITE_MS[$dev] > 0 && since_write < 3000 )) || \
+                 (( LAST_WRITE_MS[$dev] > 0 && since_write < 10000 && (WRITEBACK_KB >= 512 || TOTAL_CACHE_KB >= 16384) )); then
                 DEV_BADGE="${BG_BADGE_YEL}${BOLD}${C_YELLOW} ● SYNCING ${RST}"
                 DEV_BORDER="$C_YELLOW"
             elif (( r_bps > 0 )); then
@@ -733,14 +836,17 @@ while true; do
                 DEV_BORDER="$C_BORDER"
             fi
 
-            max_model=$(( TERM_W - 48 ))
-            (( max_model < 8 )) && max_model=8
+            visible_len "$DEV_BADGE"; badge_len=$REPLY
+            max_model=$(( TERM_W - 23 - ${#DEV_IDX} - ${#dev} - ${#SIZE_FMT} - badge_len ))
+            (( max_model < 6 )) && max_model=6
             get_device_label "$dev"
             truncate_str "$REPLY" "$max_model"
             DEV_MODEL="$REPLY"
 
+            max_mount=$(( TERM_W - 29 - ${#inflight} ))
+            (( max_mount < 8 )) && max_mount=8
             get_mount_summary "$dev"
-            truncate_str "$REPLY" $(( TERM_W - 36 ))
+            truncate_str "$REPLY" "$max_mount"
             DEV_MOUNT="$REPLY"
 
             # Device card header
@@ -796,6 +902,8 @@ while true; do
         done
     fi
 
+    (( PAUSED == 0 && JUST_RESUMED == 1 )) && JUST_RESUMED=0
+
     # --- 4. FOOTER & STATUS BAR ---
     KEYS_LINE=" ${BG_KEY}${BOLD}${C_ACCENT} S ${RST}${C_SUB} Sync All   "
     KEYS_LINE+="${BG_KEY}${BOLD}${C_ACCENT} 1-9 ${RST}${C_SUB} Safe Eject   "
@@ -841,6 +949,7 @@ while true; do
                 if (( PAUSED == 1 )); then
                     set_status "warn" "Monitoring paused — press [P] to resume." 60
                 else
+                    JUST_RESUMED=1
                     set_status "ok" "Live monitoring resumed." 2
                 fi
                 ;;
